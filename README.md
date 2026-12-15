@@ -52,6 +52,7 @@ try root.execute(allocator, argv); // argv: []const []const u8
 - `Context`: `flag(name)`, `flagBool(name)`, `positionals`
 - `Command.execute(allocator, argv)` parses args, dispatches subcommands, prints help on `help`/`-h`/`--help`
 
-## Not yet
+## Notes
 
-Persistent/global flags, completions, man pages, arg validation, and flag types beyond string/bool.
+- Flags marked `persistent: true` are accepted by the declaring command and its subcommands (before or after the subcommand name).
+- Not yet: completions, man pages, arg validation, and flag types beyond string/bool.

@@ -8,7 +8,7 @@ pub const Flag = struct {
     default_value: ?[]const u8 = null,
     persistent: bool = false,
 
-    pub const Kind = enum { bool, string };
+    pub const Kind = enum { bool, string, int, float };
 };
 
 pub const Context = struct {
@@ -17,6 +17,8 @@ pub const Context = struct {
     positionals: []const []const u8,
     flags: std.StringHashMapUnmanaged([]const u8) = .empty,
     bools: std.StringHashMapUnmanaged(bool) = .empty,
+    ints: std.StringHashMapUnmanaged(i64) = .empty,
+    floats: std.StringHashMapUnmanaged(f64) = .empty,
 
     pub fn flag(self: *const Context, name: []const u8) ?[]const u8 {
         return self.flags.get(name);
@@ -26,9 +28,19 @@ pub const Context = struct {
         return self.bools.get(name) orelse false;
     }
 
+    pub fn flagInt(self: *const Context, name: []const u8) ?i64 {
+        return self.ints.get(name);
+    }
+
+    pub fn flagFloat(self: *const Context, name: []const u8) ?f64 {
+        return self.floats.get(name);
+    }
+
     pub fn deinit(self: *Context) void {
         self.flags.deinit(self.allocator);
         self.bools.deinit(self.allocator);
+        self.ints.deinit(self.allocator);
+        self.floats.deinit(self.allocator);
         self.allocator.free(self.positionals);
     }
 };
@@ -37,6 +49,7 @@ pub const Error = error{
     UnknownFlag,
     MissingValue,
     UnknownCommand,
+    InvalidValue,
 };
 
 pub const Command = struct {
@@ -47,7 +60,7 @@ pub const Command = struct {
     flags: []const Flag = &.{},
 
     pub fn execute(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8) anyerror!void {
-        return self.exec(allocator, argv, &.{}, null, null);
+        return self.exec(allocator, argv, &.{}, null, null, null, null);
     }
 
     fn exec(
@@ -57,8 +70,10 @@ pub const Command = struct {
         inherited: []const Flag,
         inherited_flags: ?*const std.StringHashMapUnmanaged([]const u8),
         inherited_bools: ?*const std.StringHashMapUnmanaged(bool),
+        inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
+        inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
     ) anyerror!void {
-        var parsed = try self.parse(allocator, argv, inherited, inherited_flags, inherited_bools);
+        var parsed = try self.parse(allocator, argv, inherited, inherited_flags, inherited_bools, inherited_ints, inherited_floats);
         defer parsed.deinit();
 
         if (parsed.help_requested) {
@@ -68,7 +83,7 @@ pub const Command = struct {
         if (parsed.subcommand) |sub| {
             const next = try collectPersistent(allocator, self.flags, inherited);
             defer if (next.len > 0) allocator.free(next);
-            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools);
+            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools, &parsed.context.ints, &parsed.context.floats);
         }
         if (self.run) |run_fn| {
             var ctx = parsed.context;
@@ -107,17 +122,23 @@ pub const Command = struct {
         inherited: []const Flag,
         inherited_flags: ?*const std.StringHashMapUnmanaged([]const u8),
         inherited_bools: ?*const std.StringHashMapUnmanaged(bool),
+        inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
+        inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
     ) anyerror!Parsed {
         var flags: std.StringHashMapUnmanaged([]const u8) = .empty;
         errdefer flags.deinit(allocator);
         var bools: std.StringHashMapUnmanaged(bool) = .empty;
         errdefer bools.deinit(allocator);
+        var ints: std.StringHashMapUnmanaged(i64) = .empty;
+        errdefer ints.deinit(allocator);
+        var floats: std.StringHashMapUnmanaged(f64) = .empty;
+        errdefer floats.deinit(allocator);
 
         for (self.flags) |f| {
-            try putDefault(allocator, &flags, &bools, f);
+            try putDefault(allocator, &flags, &bools, &ints, &floats, f);
         }
         for (inherited) |f| {
-            try putDefault(allocator, &flags, &bools, f);
+            try putDefault(allocator, &flags, &bools, &ints, &floats, f);
         }
         for (inherited) |f| {
             switch (f.kind) {
@@ -126,6 +147,12 @@ pub const Command = struct {
                 },
                 .bool => if (inherited_bools) |m| {
                     if (m.get(f.name)) |v| try bools.put(allocator, f.name, v);
+                },
+                .int => if (inherited_ints) |m| {
+                    if (m.get(f.name)) |v| try ints.put(allocator, f.name, v);
+                },
+                .float => if (inherited_floats) |m| {
+                    if (m.get(f.name)) |v| try floats.put(allocator, f.name, v);
                 },
             }
         }
@@ -148,7 +175,7 @@ pub const Command = struct {
                 if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
                     const name = body[0..eq];
                     const val = body[eq + 1 ..];
-                    try self.applyLong(allocator, &flags, &bools, name, .{ .value = val }, inherited);
+                    try self.applyLong(allocator, &flags, &bools, &ints, &floats, name, .{ .value = val }, inherited);
                 } else {
                     const name = body;
                     if (std.mem.eql(u8, name, "help")) {
@@ -156,10 +183,10 @@ pub const Command = struct {
                     } else if (self.findFlag(name, inherited)) |f| {
                         switch (f.kind) {
                             .bool => try bools.put(allocator, f.name, true),
-                            .string => {
+                            .string, .int, .float => {
                                 i += 1;
                                 if (i >= argv.len) return Error.MissingValue;
-                                try flags.put(allocator, f.name, argv[i]);
+                                try self.applyLong(allocator, &flags, &bools, &ints, &floats, name, .{ .value = argv[i] }, inherited);
                             },
                         }
                     } else {
@@ -176,10 +203,11 @@ pub const Command = struct {
                 } else if (self.findShort(short, inherited)) |f| {
                     switch (f.kind) {
                         .bool => try bools.put(allocator, f.name, true),
-                        .string => {
+                        .string, .int, .float => {
                             i += 1;
                             if (i >= argv.len) return Error.MissingValue;
-                            try flags.put(allocator, f.name, argv[i]);
+                            const name = f.name;
+                            try self.applyLong(allocator, &flags, &bools, &ints, &floats, name, .{ .value = argv[i] }, inherited);
                         },
                     }
                 } else {
@@ -203,6 +231,8 @@ pub const Command = struct {
                             .positionals = try positionals.toOwnedSlice(allocator),
                             .flags = flags,
                             .bools = bools,
+                            .ints = ints,
+                            .floats = floats,
                         },
                         .help_requested = true,
                         .help_target = target,
@@ -216,6 +246,8 @@ pub const Command = struct {
                             .positionals = try positionals.toOwnedSlice(allocator),
                             .flags = flags,
                             .bools = bools,
+                            .ints = ints,
+                            .floats = floats,
                         },
                         .subcommand = .{ .cmd = sub, .argv = argv[i + 1 ..] },
                     };
@@ -233,6 +265,8 @@ pub const Command = struct {
                 .positionals = try positionals.toOwnedSlice(allocator),
                 .flags = flags,
                 .bools = bools,
+                .ints = ints,
+                .floats = floats,
             },
         };
     }
@@ -244,6 +278,8 @@ pub const Command = struct {
         allocator: std.mem.Allocator,
         flags: *std.StringHashMapUnmanaged([]const u8),
         bools: *std.StringHashMapUnmanaged(bool),
+        ints: *std.StringHashMapUnmanaged(i64),
+        floats: *std.StringHashMapUnmanaged(f64),
         name: []const u8,
         val: LongVal,
         inherited: []const Flag,
@@ -267,6 +303,20 @@ pub const Command = struct {
                     .none => return Error.MissingValue,
                 };
                 try flags.put(allocator, f.name, v);
+            },
+            .int => {
+                const v = switch (val) {
+                    .value => |x| x,
+                    .none => return Error.MissingValue,
+                };
+                try ints.put(allocator, f.name, std.fmt.parseInt(i64, v, 10) catch return Error.InvalidValue);
+            },
+            .float => {
+                const v = switch (val) {
+                    .value => |x| x,
+                    .none => return Error.MissingValue,
+                };
+                try floats.put(allocator, f.name, std.fmt.parseFloat(f64, v) catch return Error.InvalidValue);
             },
         }
     }
@@ -322,10 +372,19 @@ pub const Command = struct {
     }
 };
 
-fn putDefault(allocator: std.mem.Allocator, flags: *std.StringHashMapUnmanaged([]const u8), bools: *std.StringHashMapUnmanaged(bool), f: Flag) !void {
+fn putDefault(
+    allocator: std.mem.Allocator,
+    flags: *std.StringHashMapUnmanaged([]const u8),
+    bools: *std.StringHashMapUnmanaged(bool),
+    ints: *std.StringHashMapUnmanaged(i64),
+    floats: *std.StringHashMapUnmanaged(f64),
+    f: Flag,
+) !void {
     switch (f.kind) {
         .bool => try bools.put(allocator, f.name, false),
         .string => if (f.default_value) |dv| try flags.put(allocator, f.name, dv),
+        .int => if (f.default_value) |dv| try ints.put(allocator, f.name, std.fmt.parseInt(i64, dv, 10) catch return Error.InvalidValue),
+        .float => if (f.default_value) |dv| try floats.put(allocator, f.name, std.fmt.parseFloat(f64, dv) catch return Error.InvalidValue),
     }
 }
 
@@ -457,4 +516,31 @@ test "non-persistent root flag not inherited" {
         },
     };
     try std.testing.expectError(Error.UnknownFlag, root.execute(alloc, &.{ "child", "--local" }));
+}
+
+test "int and float flags" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{
+        .name = "serve",
+        .flags = &.{
+            .{ .name = "port", .short = 'p', .kind = .int, .default_value = "8080" },
+            .{ .name = "ratio", .kind = .float, .default_value = "0.5" },
+        },
+        .run = struct {
+            fn run(ctx: *Context) !void {
+                try std.testing.expectEqual(@as(i64, 3000), ctx.flagInt("port").?);
+                try std.testing.expectEqual(@as(f64, 1.25), ctx.flagFloat("ratio").?);
+            }
+        }.run,
+    };
+    try cmd.execute(alloc, &.{ "-p", "3000", "--ratio=1.25" });
+}
+
+test "invalid int flag errors" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{
+        .name = "x",
+        .flags = &.{.{ .name = "n", .kind = .int }},
+    };
+    try std.testing.expectError(Error.InvalidValue, cmd.execute(alloc, &.{ "--n", "nope" }));
 }

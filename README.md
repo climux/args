@@ -48,11 +48,12 @@ try root.execute(allocator, argv); // argv: []const []const u8
 ## API (current)
 
 - `Command`: `name`, `about`, `run`, `commands`, `flags`
-- `Flag`: `name`, `short`, `about`, `kind` (`.bool` / `.string` / `.int` / `.float`), `default_value`, `persistent`
+- `Flag`: `name`, `short`, `about`, `kind` (`.bool` / `.string` / `.int` / `.float`), `default_value`, `persistent`, `required`
 - `Context`: `flag(name)`, `flagBool(name)`, `flagInt(name)`, `flagFloat(name)`, `positionals`
 - `Command.execute(allocator, argv)` parses args, dispatches subcommands, prints help on `help`/`-h`/`--help`
 
 ## Notes
 
 - Flags marked `persistent: true` are accepted by the declaring command and its subcommands (before or after the subcommand name).
-- Not yet: completions, man pages, positional/flag validation, and richer flag types (lists, enums, duration, etc.).
+- `required: true` makes a flag mandatory (missing -> `error.MissingRequiredFlag`).
+- Not yet: completions, man pages, positional validation, and richer flag types (lists, enums, duration, etc.).

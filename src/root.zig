@@ -12,6 +12,16 @@ pub const Flag = struct {
     pub const Kind = enum { bool, string, int, float };
 };
 
+pub const Diag = struct {
+    arg: []const u8 = "",
+    value: []const u8 = "",
+};
+
+pub const RunOptions = struct {
+    userdata: ?*anyopaque = null,
+    diag: ?*Diag = null,
+};
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     command: *const Command,
@@ -60,16 +70,22 @@ pub const Error = error{
 pub const Command = struct {
     name: []const u8,
     about: []const u8 = "",
-    run: ?*const fn (*Context) anyerror!void = null,
+    run: ?*const fn (*Context) anyerror!u8 = null,
     commands: []const *const Command = &.{},
     flags: []const Flag = &.{},
+    help: ?[]const u8 = null,
+    on_unknown_command: ?*const fn (*const Command, []const u8) anyerror!u8 = null,
 
-    pub fn execute(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8) anyerror!void {
-        return self.executeWith(allocator, argv, null);
+    pub fn execute(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8) anyerror!u8 {
+        return self.executeOpts(allocator, argv, .{});
     }
 
-    pub fn executeWith(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8, userdata: ?*anyopaque) anyerror!void {
-        return self.exec(allocator, argv, &.{}, null, null, null, null, null, userdata);
+    pub fn executeWith(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8, userdata: ?*anyopaque) anyerror!u8 {
+        return self.executeOpts(allocator, argv, .{ .userdata = userdata });
+    }
+
+    pub fn executeOpts(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8, opts: RunOptions) anyerror!u8 {
+        return self.exec(allocator, argv, &.{}, null, null, null, null, null, opts);
     }
 
     fn exec(
@@ -82,32 +98,43 @@ pub const Command = struct {
         inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
         inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
         inherited_seen: ?*const std.StringHashMapUnmanaged(void),
-        userdata: ?*anyopaque,
-    ) anyerror!void {
-        var parsed = try self.parse(allocator, argv, inherited, inherited_flags, inherited_bools, inherited_ints, inherited_floats, inherited_seen, userdata);
+        opts: RunOptions,
+    ) anyerror!u8 {
+        var parsed = self.parse(allocator, argv, inherited, inherited_flags, inherited_bools, inherited_ints, inherited_floats, inherited_seen, opts) catch |err| {
+            return err;
+        };
         defer parsed.deinit();
 
         if (parsed.help_requested) {
             try parsed.help_target.printHelp();
-            return;
+            return 0;
         }
         if (parsed.subcommand) |sub| {
             const next = try collectPersistent(allocator, self.flags, inherited);
             defer if (next.len > 0) allocator.free(next);
-            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools, &parsed.context.ints, &parsed.context.floats, &parsed.context.seen, userdata);
+            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools, &parsed.context.ints, &parsed.context.floats, &parsed.context.seen, opts);
         }
         if (self.commands.len > 0 and parsed.context.positionals.len > 0) {
+            const name = parsed.context.positionals[0];
+            if (opts.diag) |d| d.* = .{ .arg = name };
+            if (self.on_unknown_command) |hook| {
+                parsed.owned = false;
+                var ctx = parsed.context;
+                defer ctx.deinit();
+                return hook(self, name);
+            }
             try self.printHelp();
             return Error.UnknownCommand;
         }
         if (self.run) |run_fn| {
-            try checkRequired(self.flags, inherited, &parsed.context.seen);
+            checkRequired(self.flags, inherited, &parsed.context.seen, opts.diag) catch |err| return err;
             var ctx = parsed.context;
             parsed.owned = false;
             defer ctx.deinit();
             return run_fn(&ctx);
         }
         try self.printHelp();
+        return 0;
     }
 
     const SubDispatch = struct {
@@ -137,8 +164,10 @@ pub const Command = struct {
         inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
         inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
         inherited_seen: ?*const std.StringHashMapUnmanaged(void),
-        userdata: ?*anyopaque,
+        opts: RunOptions,
     ) anyerror!Parsed {
+        const userdata = opts.userdata;
+        const diag = opts.diag;
         var flags: std.StringHashMapUnmanaged([]const u8) = .empty;
         errdefer flags.deinit(allocator);
         var bools: std.StringHashMapUnmanaged(bool) = .empty;
@@ -194,7 +223,7 @@ pub const Command = struct {
                 if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
                     const name = body[0..eq];
                     const val = body[eq + 1 ..];
-                    try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = val }, inherited);
+                    try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = val }, inherited, diag);
                 } else {
                     const name = body;
                     if (std.mem.eql(u8, name, "help")) {
@@ -207,11 +236,15 @@ pub const Command = struct {
                             },
                             .string, .int, .float => {
                                 i += 1;
-                                if (i >= argv.len) return Error.MissingValue;
-                                try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = argv[i] }, inherited);
+                                if (i >= argv.len) {
+                                    if (diag) |d| d.* = .{ .arg = f.name };
+                                    return Error.MissingValue;
+                                }
+                                try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = argv[i] }, inherited, diag);
                             },
                         }
                     } else {
+                        if (diag) |d| d.* = .{ .arg = name };
                         return Error.UnknownFlag;
                     }
                 }
@@ -230,12 +263,16 @@ pub const Command = struct {
                         },
                         .string, .int, .float => {
                             i += 1;
-                            if (i >= argv.len) return Error.MissingValue;
+                            if (i >= argv.len) {
+                                if (diag) |d| d.* = .{ .arg = f.name };
+                                return Error.MissingValue;
+                            }
                             const name = f.name;
-                            try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = argv[i] }, inherited);
+                            try self.applyLong(allocator, &flags, &bools, &ints, &floats, &seen, name, .{ .value = argv[i] }, inherited, diag);
                         },
                     }
                 } else {
+                    if (diag) |d| d.* = .{ .arg = arg };
                     return Error.UnknownFlag;
                 }
                 i += 1;
@@ -315,12 +352,16 @@ pub const Command = struct {
         name: []const u8,
         val: LongVal,
         inherited: []const Flag,
+        diag: ?*Diag,
     ) anyerror!void {
         if (std.mem.eql(u8, name, "help")) {
             try bools.put(allocator, "help", true);
             return;
         }
-        const f = self.findFlag(name, inherited) orelse return Error.UnknownFlag;
+        const f = self.findFlag(name, inherited) orelse {
+            if (diag) |d| d.* = .{ .arg = name };
+            return Error.UnknownFlag;
+        };
         switch (f.kind) {
             .bool => {
                 const b = switch (val) {
@@ -332,58 +373,67 @@ pub const Command = struct {
             .string => {
                 const v = switch (val) {
                     .value => |x| x,
-                    .none => return Error.MissingValue,
+                    .none => {
+                        if (diag) |d| d.* = .{ .arg = f.name };
+                        return Error.MissingValue;
+                    },
                 };
                 try flags.put(allocator, f.name, v);
             },
             .int => {
                 const v = switch (val) {
                     .value => |x| x,
-                    .none => return Error.MissingValue,
+                    .none => {
+                        if (diag) |d| d.* = .{ .arg = f.name };
+                        return Error.MissingValue;
+                    },
                 };
-                try ints.put(allocator, f.name, std.fmt.parseInt(i64, v, 10) catch return Error.InvalidValue);
+                try ints.put(allocator, f.name, std.fmt.parseInt(i64, v, 10) catch {
+                    if (diag) |d| d.* = .{ .arg = f.name, .value = v };
+                    return Error.InvalidValue;
+                });
             },
             .float => {
                 const v = switch (val) {
                     .value => |x| x,
-                    .none => return Error.MissingValue,
+                    .none => {
+                        if (diag) |d| d.* = .{ .arg = f.name };
+                        return Error.MissingValue;
+                    },
                 };
-                try floats.put(allocator, f.name, std.fmt.parseFloat(f64, v) catch return Error.InvalidValue);
+                try floats.put(allocator, f.name, std.fmt.parseFloat(f64, v) catch {
+                    if (diag) |d| d.* = .{ .arg = f.name, .value = v };
+                    return Error.InvalidValue;
+                });
             },
         }
         try seen.put(allocator, f.name, {});
     }
 
     pub fn printHelp(self: *const Command) !void {
-        if (self.about.len > 0) {
-            std.debug.print("{s}\n\n", .{self.about});
-        }
-        std.debug.print("Usage:\n  {s}", .{self.name});
-        if (self.flags.len > 0) std.debug.print(" [flags]", .{});
-        if (self.commands.len > 0) std.debug.print(" [command]", .{});
-        std.debug.print("\n", .{});
+        if (self.help) |h| return writeAllStdout(h);
+        var buf: [8192]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        self.writeHelp(&w) catch return error.WriteFailed;
+        return writeAllStdout(w.buffered());
+    }
 
-        if (self.commands.len > 0) {
-            std.debug.print("\nCommands:\n", .{});
-            for (self.commands) |c| {
-                std.debug.print("  {s:<16} {s}\n", .{ c.name, c.about });
-            }
-        }
-
-        if (self.flags.len > 0 or true) {
-            std.debug.print("\nFlags:\n", .{});
-            for (self.flags) |f| {
-                if (f.short) |s| {
-                    std.debug.print("  -{c}, --{s:<16} {s}\n", .{ s, f.name, f.about });
-                } else {
-                    std.debug.print("      --{s:<16} {s}\n", .{ f.name, f.about });
-                }
-            }
-            std.debug.print("  -h, --help{s:17} Show help\n", .{""});
+    fn writeAllStdout(bytes: []const u8) !void {
+        const fd: i32 = @intCast(std.Io.File.stdout().handle);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const rc = std.os.linux.write(fd, bytes[i..].ptr, bytes.len - i);
+            const n: isize = @bitCast(rc);
+            if (n <= 0) return error.WriteFailed;
+            i += @intCast(n);
         }
     }
 
     pub fn writeHelp(self: *const Command, w: anytype) !void {
+        if (self.help) |h| {
+            try w.writeAll(h);
+            return;
+        }
         if (self.about.len > 0) try w.print("{s}\n\n", .{self.about});
         try w.print("Usage:\n  {s}", .{self.name});
         if (self.flags.len > 0) try w.print(" [flags]", .{});
@@ -442,9 +492,15 @@ fn putDefault(
     }
 }
 
-fn checkRequired(local: []const Flag, inherited: []const Flag, seen: *const std.StringHashMapUnmanaged(void)) Error!void {
-    for (local) |f| if (f.required and !seen.contains(f.name)) return Error.MissingRequiredFlag;
-    for (inherited) |f| if (f.required and !seen.contains(f.name)) return Error.MissingRequiredFlag;
+fn checkRequired(local: []const Flag, inherited: []const Flag, seen: *const std.StringHashMapUnmanaged(void), diag: ?*Diag) Error!void {
+    for (local) |f| if (f.required and !seen.contains(f.name)) {
+        if (diag) |d| d.* = .{ .arg = f.name };
+        return Error.MissingRequiredFlag;
+    };
+    for (inherited) |f| if (f.required and !seen.contains(f.name)) {
+        if (diag) |d| d.* = .{ .arg = f.name };
+        return Error.MissingRequiredFlag;
+    };
 }
 
 fn collectPersistent(allocator: std.mem.Allocator, local: []const Flag, inherited: []const Flag) ![]const Flag {
@@ -483,15 +539,16 @@ test "parse flags and positionals" {
             .{ .name = "loud", .short = 'l', .kind = .bool, .about = "Uppercase" },
         },
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expectEqualStrings("world", ctx.flag("name").?);
                 try std.testing.expect(ctx.flagBool("loud"));
                 try std.testing.expectEqual(@as(usize, 1), ctx.positionals.len);
                 try std.testing.expectEqualStrings("extra", ctx.positionals[0]);
+                return 0;
             }
         }.run,
     };
-    try cmd.execute(alloc, &.{ "--name", "world", "-l", "extra" });
+    _ = try cmd.execute(alloc, &.{ "--name", "world", "-l", "extra" });
 }
 
 test "subcommand dispatch" {
@@ -500,8 +557,9 @@ test "subcommand dispatch" {
         .name = "hello",
         .about = "Say hello",
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expectEqualStrings("zig", ctx.flag("who").?);
+                return 0;
             }
         }.run,
         .flags = &.{
@@ -513,7 +571,7 @@ test "subcommand dispatch" {
         .about = "Test app",
         .commands = &.{&sub},
     };
-    try root.execute(alloc, &.{ "hello", "--who", "zig" });
+    _ = try root.execute(alloc, &.{ "hello", "--who", "zig" });
 }
 
 test "unknown flag errors" {
@@ -527,9 +585,10 @@ test "persistent flag inherited by subcommand" {
     const sub = Command{
         .name = "child",
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expect(ctx.flagBool("verbose"));
                 try std.testing.expectEqualStrings("json", ctx.flag("format").?);
+                return 0;
             }
         }.run,
     };
@@ -541,7 +600,7 @@ test "persistent flag inherited by subcommand" {
             .{ .name = "format", .kind = .string, .default_value = "text", .persistent = true },
         },
     };
-    try root.execute(alloc, &.{ "child", "--verbose", "--format", "json" });
+    _ = try root.execute(alloc, &.{ "child", "--verbose", "--format", "json" });
 }
 
 test "persistent flag accepted before subcommand" {
@@ -549,8 +608,9 @@ test "persistent flag accepted before subcommand" {
     const sub = Command{
         .name = "child",
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expect(ctx.flagBool("verbose"));
+                return 0;
             }
         }.run,
     };
@@ -561,7 +621,7 @@ test "persistent flag accepted before subcommand" {
             .{ .name = "verbose", .kind = .bool, .persistent = true },
         },
     };
-    try root.execute(alloc, &.{ "--verbose", "child" });
+    _ = try root.execute(alloc, &.{ "--verbose", "child" });
 }
 
 test "non-persistent root flag not inherited" {
@@ -586,13 +646,14 @@ test "int and float flags" {
             .{ .name = "ratio", .kind = .float, .default_value = "0.5" },
         },
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expectEqual(@as(i64, 3000), ctx.flagInt("port").?);
                 try std.testing.expectEqual(@as(f64, 1.25), ctx.flagFloat("ratio").?);
+                return 0;
             }
         }.run,
     };
-    try cmd.execute(alloc, &.{ "-p", "3000", "--ratio=1.25" });
+    _ = try cmd.execute(alloc, &.{ "-p", "3000", "--ratio=1.25" });
 }
 
 test "invalid int flag errors" {
@@ -610,7 +671,9 @@ test "required flag missing errors" {
         .name = "greet",
         .flags = &.{.{ .name = "name", .kind = .string, .required = true }},
         .run = struct {
-            fn run(_: *Context) !void {}
+            fn run(_: *Context) !u8 {
+                return 0;
+            }
         }.run,
     };
     try std.testing.expectError(Error.MissingRequiredFlag, cmd.execute(alloc, &.{}));
@@ -622,12 +685,13 @@ test "required flag provided ok" {
         .name = "greet",
         .flags = &.{.{ .name = "name", .kind = .string, .required = true }},
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 try std.testing.expectEqualStrings("zig", ctx.flag("name").?);
+                return 0;
             }
         }.run,
     };
-    try cmd.execute(alloc, &.{ "--name", "zig" });
+    _ = try cmd.execute(alloc, &.{ "--name", "zig" });
 }
 
 test "unknown subcommand errors even when run exists" {
@@ -637,7 +701,9 @@ test "unknown subcommand errors even when run exists" {
         .name = "app",
         .commands = &.{&sub},
         .run = struct {
-            fn run(_: *Context) !void {}
+            fn run(_: *Context) !u8 {
+                return 0;
+            }
         }.run,
     };
     try std.testing.expectError(Error.UnknownCommand, root.execute(alloc, &.{"bogus"}));
@@ -649,12 +715,116 @@ test "executeWith passes userdata" {
     const cmd = Command{
         .name = "app",
         .run = struct {
-            fn run(ctx: *Context) !void {
+            fn run(ctx: *Context) !u8 {
                 const p: *u8 = @ptrCast(@alignCast(ctx.userdata.?));
                 p.* = 42;
+                return 0;
             }
         }.run,
     };
-    try cmd.executeWith(alloc, &.{}, @ptrCast(&code));
+    _ = try cmd.executeWith(alloc, &.{}, @ptrCast(&code));
     try std.testing.expectEqual(@as(u8, 42), code);
+}
+
+test "run returns exit code" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{ .name = "app", .run = struct {
+        fn run(_: *Context) !u8 {
+            return 7;
+        }
+    }.run };
+    const code = try cmd.execute(alloc, &.{});
+    try std.testing.expectEqual(@as(u8, 7), code);
+}
+
+test "diag reports unknown flag" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{ .name = "x" };
+    var d: Diag = .{};
+    try std.testing.expectError(Error.UnknownFlag, cmd.executeOpts(alloc, &.{"--nope"}, .{ .diag = &d }));
+    try std.testing.expectEqualStrings("nope", d.arg);
+}
+
+test "diag reports missing value" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{ .name = "x", .flags = &.{.{ .name = "dir", .short = 'd', .kind = .string }} };
+    var d: Diag = .{};
+    try std.testing.expectError(Error.MissingValue, cmd.executeOpts(alloc, &.{"-d"}, .{ .diag = &d }));
+    try std.testing.expectEqualStrings("dir", d.arg);
+}
+
+test "diag reports invalid int value" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{ .name = "x", .flags = &.{.{ .name = "n", .kind = .int }} };
+    var d: Diag = .{};
+    try std.testing.expectError(Error.InvalidValue, cmd.executeOpts(alloc, &.{ "--n", "nope" }, .{ .diag = &d }));
+    try std.testing.expectEqualStrings("n", d.arg);
+    try std.testing.expectEqualStrings("nope", d.value);
+}
+
+test "diag reports missing required flag" {
+    const alloc = std.testing.allocator;
+    const cmd = Command{
+        .name = "greet",
+        .flags = &.{.{ .name = "name", .kind = .string, .required = true }},
+        .run = struct {
+            fn run(_: *Context) !u8 {
+                return 0;
+            }
+        }.run,
+    };
+    var d: Diag = .{};
+    try std.testing.expectError(Error.MissingRequiredFlag, cmd.executeOpts(alloc, &.{}, .{ .diag = &d }));
+    try std.testing.expectEqualStrings("name", d.arg);
+}
+
+test "diag reports unknown subcommand name" {
+    const alloc = std.testing.allocator;
+    const sub = Command{ .name = "known" };
+    const root = Command{
+        .name = "app",
+        .commands = &.{&sub},
+        .run = struct {
+            fn run(_: *Context) !u8 {
+                return 0;
+            }
+        }.run,
+    };
+    var d: Diag = .{};
+    try std.testing.expectError(Error.UnknownCommand, root.executeOpts(alloc, &.{"bogus"}, .{ .diag = &d }));
+    try std.testing.expectEqualStrings("bogus", d.arg);
+}
+
+test "on_unknown_command hook overrides default" {
+    const alloc = std.testing.allocator;
+    const sub = Command{ .name = "known" };
+    const root = Command{
+        .name = "app",
+        .commands = &.{&sub},
+        .on_unknown_command = struct {
+            fn hook(_: *const Command, name: []const u8) !u8 {
+                return if (std.mem.eql(u8, name, "bogus")) 99 else 1;
+            }
+        }.hook,
+    };
+    const code = try root.execute(alloc, &.{"bogus"});
+    try std.testing.expectEqual(@as(u8, 99), code);
+}
+
+test "custom help text" {
+    const cmd = Command{ .name = "app", .help = "my custom usage\n" };
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try cmd.writeHelp(&w);
+    try std.testing.expectEqualStrings("my custom usage\n", w.buffered());
+}
+
+test "writeHelp default format" {
+    const cmd = Command{ .name = "app", .about = "Hi", .flags = &.{.{ .name = "name", .short = 'n', .kind = .string, .about = "Name" }} };
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try cmd.writeHelp(&w);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "--name") != null);
 }

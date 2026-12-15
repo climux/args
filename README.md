@@ -49,11 +49,13 @@ try root.execute(allocator, argv); // argv: []const []const u8
 
 - `Command`: `name`, `about`, `run`, `commands`, `flags`
 - `Flag`: `name`, `short`, `about`, `kind` (`.bool` / `.string` / `.int` / `.float`), `default_value`, `persistent`, `required`
-- `Context`: `flag(name)`, `flagBool(name)`, `flagInt(name)`, `flagFloat(name)`, `positionals`
-- `Command.execute(allocator, argv)` parses args, dispatches subcommands, prints help on `help`/`-h`/`--help`
+- `Context`: `flag(name)`, `flagBool(name)`, `flagInt(name)`, `flagFloat(name)`, `positionals`, `userdata`
+- `Command.execute(allocator, argv)` / `executeWith(allocator, argv, userdata)` parse args, dispatch subcommands, print help on `help`/`-h`/`--help`
+- `Command.writeHelp(writer)` writes help to any writer; `printHelp()` prints to stderr
 
 ## Notes
 
 - Flags marked `persistent: true` are accepted by the declaring command and its subcommands (before or after the subcommand name).
 - `required: true` makes a flag mandatory (missing -> `error.MissingRequiredFlag`).
+- A command with subcommands treats an unknown first positional as `UnknownCommand` (even if it has a `run`).
 - Not yet: completions, man pages, positional validation, and richer flag types (lists, enums, duration, etc.).

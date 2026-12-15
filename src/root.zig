@@ -21,6 +21,7 @@ pub const Context = struct {
     ints: std.StringHashMapUnmanaged(i64) = .empty,
     floats: std.StringHashMapUnmanaged(f64) = .empty,
     seen: std.StringHashMapUnmanaged(void) = .empty,
+    userdata: ?*anyopaque = null,
 
     pub fn flag(self: *const Context, name: []const u8) ?[]const u8 {
         return self.flags.get(name);
@@ -64,7 +65,11 @@ pub const Command = struct {
     flags: []const Flag = &.{},
 
     pub fn execute(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8) anyerror!void {
-        return self.exec(allocator, argv, &.{}, null, null, null, null, null);
+        return self.executeWith(allocator, argv, null);
+    }
+
+    pub fn executeWith(self: *const Command, allocator: std.mem.Allocator, argv: []const []const u8, userdata: ?*anyopaque) anyerror!void {
+        return self.exec(allocator, argv, &.{}, null, null, null, null, null, userdata);
     }
 
     fn exec(
@@ -77,8 +82,9 @@ pub const Command = struct {
         inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
         inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
         inherited_seen: ?*const std.StringHashMapUnmanaged(void),
+        userdata: ?*anyopaque,
     ) anyerror!void {
-        var parsed = try self.parse(allocator, argv, inherited, inherited_flags, inherited_bools, inherited_ints, inherited_floats, inherited_seen);
+        var parsed = try self.parse(allocator, argv, inherited, inherited_flags, inherited_bools, inherited_ints, inherited_floats, inherited_seen, userdata);
         defer parsed.deinit();
 
         if (parsed.help_requested) {
@@ -88,7 +94,11 @@ pub const Command = struct {
         if (parsed.subcommand) |sub| {
             const next = try collectPersistent(allocator, self.flags, inherited);
             defer if (next.len > 0) allocator.free(next);
-            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools, &parsed.context.ints, &parsed.context.floats, &parsed.context.seen);
+            return sub.cmd.exec(allocator, sub.argv, next, &parsed.context.flags, &parsed.context.bools, &parsed.context.ints, &parsed.context.floats, &parsed.context.seen, userdata);
+        }
+        if (self.commands.len > 0 and parsed.context.positionals.len > 0) {
+            try self.printHelp();
+            return Error.UnknownCommand;
         }
         if (self.run) |run_fn| {
             try checkRequired(self.flags, inherited, &parsed.context.seen);
@@ -96,10 +106,6 @@ pub const Command = struct {
             parsed.owned = false;
             defer ctx.deinit();
             return run_fn(&ctx);
-        }
-        if (self.commands.len > 0 and parsed.context.positionals.len > 0) {
-            try self.printHelp();
-            return Error.UnknownCommand;
         }
         try self.printHelp();
     }
@@ -131,6 +137,7 @@ pub const Command = struct {
         inherited_ints: ?*const std.StringHashMapUnmanaged(i64),
         inherited_floats: ?*const std.StringHashMapUnmanaged(f64),
         inherited_seen: ?*const std.StringHashMapUnmanaged(void),
+        userdata: ?*anyopaque,
     ) anyerror!Parsed {
         var flags: std.StringHashMapUnmanaged([]const u8) = .empty;
         errdefer flags.deinit(allocator);
@@ -252,6 +259,7 @@ pub const Command = struct {
                             .ints = ints,
                             .floats = floats,
                             .seen = seen,
+                            .userdata = userdata,
                         },
                         .help_requested = true,
                         .help_target = target,
@@ -268,6 +276,7 @@ pub const Command = struct {
                             .ints = ints,
                             .floats = floats,
                             .seen = seen,
+                            .userdata = userdata,
                         },
                         .subcommand = .{ .cmd = sub, .argv = argv[i + 1 ..] },
                     };
@@ -288,6 +297,7 @@ pub const Command = struct {
                 .ints = ints,
                 .floats = floats,
                 .seen = seen,
+                .userdata = userdata,
             },
         };
     }
@@ -371,6 +381,27 @@ pub const Command = struct {
             }
             std.debug.print("  -h, --help{s:17} Show help\n", .{""});
         }
+    }
+
+    pub fn writeHelp(self: *const Command, w: anytype) !void {
+        if (self.about.len > 0) try w.print("{s}\n\n", .{self.about});
+        try w.print("Usage:\n  {s}", .{self.name});
+        if (self.flags.len > 0) try w.print(" [flags]", .{});
+        if (self.commands.len > 0) try w.print(" [command]", .{});
+        try w.print("\n", .{});
+        if (self.commands.len > 0) {
+            try w.print("\nCommands:\n", .{});
+            for (self.commands) |c| try w.print("  {s:<16} {s}\n", .{ c.name, c.about });
+        }
+        try w.print("\nFlags:\n", .{});
+        for (self.flags) |f| {
+            if (f.short) |s| {
+                try w.print("  -{c}, --{s:<16} {s}\n", .{ s, f.name, f.about });
+            } else {
+                try w.print("      --{s:<16} {s}\n", .{ f.name, f.about });
+            }
+        }
+        try w.print("  -h, --help{s:17} Show help\n", .{""});
     }
 
     fn findFlag(self: *const Command, name: []const u8, inherited: []const Flag) ?Flag {
@@ -597,4 +628,33 @@ test "required flag provided ok" {
         }.run,
     };
     try cmd.execute(alloc, &.{ "--name", "zig" });
+}
+
+test "unknown subcommand errors even when run exists" {
+    const alloc = std.testing.allocator;
+    const sub = Command{ .name = "known" };
+    const root = Command{
+        .name = "app",
+        .commands = &.{&sub},
+        .run = struct {
+            fn run(_: *Context) !void {}
+        }.run,
+    };
+    try std.testing.expectError(Error.UnknownCommand, root.execute(alloc, &.{"bogus"}));
+}
+
+test "executeWith passes userdata" {
+    const alloc = std.testing.allocator;
+    var code: u8 = 0;
+    const cmd = Command{
+        .name = "app",
+        .run = struct {
+            fn run(ctx: *Context) !void {
+                const p: *u8 = @ptrCast(@alignCast(ctx.userdata.?));
+                p.* = 42;
+            }
+        }.run,
+    };
+    try cmd.executeWith(alloc, &.{}, @ptrCast(&code));
+    try std.testing.expectEqual(@as(u8, 42), code);
 }
